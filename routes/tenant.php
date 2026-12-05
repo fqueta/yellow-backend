@@ -38,7 +38,7 @@ use Stancl\Tenancy\Middleware\PreventAccessFromCentralDomains;
 use App\Http\Controllers\api\PermissionMenuController;
 use App\Http\Controllers\api\UserController;
 use App\Http\Controllers\api\BrevoController;
-use App\Http\Controllers\api\AlloyalController;
+use App\Http\Controllers\api\ClubeYellowController;
 
 /*
 |--------------------------------------------------------------------------
@@ -325,8 +325,12 @@ Route::name('api.')->prefix('api/v1')->middleware([
             Route::post('simulate-redemption', [BrevoController::class, 'simulateRedemptionNotification'])->name('simulate-redemption');
         });
 
-        // Rota para Alloyal SmartLink
-        Route::get('smartlink/{cpf}', [AlloyalController::class, 'smartLinkByCpf'])->name('smartlink.get');
+        // Link de entrada assinado do Clube Yellow Antena+ (usa o CPF do usuário logado)
+        Route::get('clube-yellow/link', [ClubeYellowController::class, 'link'])->name('clube-yellow.link');
+        // Status ao vivo da vida do cliente no clube (card do detalhe do cliente)
+        Route::get('clube-yellow/client/{id}', [ClubeYellowController::class, 'status'])->name('clube-yellow.status');
+        // Link assinado do clube para um cliente específico (admin/equipe ou o próprio cliente)
+        Route::get('clube-yellow/client/{id}/link', [ClubeYellowController::class, 'linkForClient'])->name('clube-yellow.client.link');
 
     });
 

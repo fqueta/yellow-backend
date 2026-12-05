@@ -2,9 +2,9 @@
 
 namespace App\Http\Controllers\api;
 
-use App\Http\Controllers\api\AlloyalController;
 use App\Http\Controllers\Controller;
 use App\Models\Client;
+use App\Services\ClubeYellowService;
 use App\Services\PermissionService;
 use App\Services\Qlib;
 use Illuminate\Http\Request;
@@ -109,17 +109,6 @@ class ClientController extends Controller
         // Converter config para array em cada cliente
         try {
             $clientCollection = $clients->getCollection();
-            $clientIds = $clientCollection->pluck('id')->unique()->filter()->toArray();
-            
-            // OTIMIZAÇÃO: Pré-carregar metadados 'is_alloyal' em uma única query (Corte de N+1)
-            $isAlloyals = [];
-            if (!empty($clientIds)) {
-                $isAlloyals = \Illuminate\Support\Facades\DB::table('usermeta')
-                    ->whereIn('user_id', $clientIds)
-                    ->where('meta_key', 'is_alloyal')
-                    ->pluck('meta_value', 'user_id')
-                    ->toArray();
-            }
 
             // OTIMIZAÇÃO: Pré-carregar nomes dos autores (parceiros) em uma única query (Corte de N+1)
             $authorIds = $clientCollection->pluck('autor')->unique()->filter()->toArray();
@@ -128,7 +117,7 @@ class ClientController extends Controller
                 $authors = User::whereIn('id', $authorIds)->pluck('name', 'id')->toArray();
             }
 
-            $clientCollection->transform(function ($client) use ($isAlloyals, $authors) {
+            $clientCollection->transform(function ($client) use ($authors) {
                 if (is_string($client->config)) {
                     $configArr = json_decode($client->config, true) ?? [];
                     if (is_array($configArr)) {
@@ -145,7 +134,6 @@ class ClientController extends Controller
                     $client->config = is_array($client->config) ? $client->config : [];
                 }
                 
-                $client->is_alloyal = $isAlloyals[$client->id] ?? false;
                 $client->autor_name = $authors[$client->autor] ?? '';
                 
                 return $client;
@@ -481,12 +469,6 @@ class ClientController extends Controller
             $ret['points'] = $savePoints;
 
             if($savePoints){
-                //enviar deposito para alloyal
-                // $ret['deposit'] = (new AlloyalController)->fazer_deposito([
-                //     'cpf'=>$client->cpf,
-                //     'client_id'=>$client->id,
-                //     'description'=>'Depósito via API'
-                // ]);
                 // $link_active_cad = Qlib::qoption('link_active_cad');
                 // $link_active_cad = str_replace('{cpf}', $client->cpf, $link_active_cad);
                 // $ret['link_active_cad'] = $link_active_cad;
@@ -548,12 +530,6 @@ class ClientController extends Controller
             $ret['points'] = $savePoints;
 
             if($savePoints){
-                 //enviar deposito para alloyal
-                // $ret['deposit'] = (new AlloyalController)->fazer_deposito([
-                //     'cpf'=>$client->cpf,
-                //     'client_id'=>$client->id,
-                //     'description'=>'Depósito via API'
-                // ]);
                 $link_active_cad = Qlib::qoption('link_active_cad');
                 $link_active_cad = str_replace('{cpf}', $client->cpf, $link_active_cad);
                 $ret['link_active_cad'] = $link_active_cad;
@@ -596,19 +572,15 @@ class ClientController extends Controller
         $client->ativo = 's';
         $client->excluido = 'n';
         $client->save();
-        //verifica se é um cliente alloyal
-        $is_alloyal = (new AlloyalController)->is_alloyal($cpf);
-        if($is_alloyal['exec']){
-            //retivar na alloyal table também
-            (new AlloyalController)->ativate([
-                'cpf'=>$cpf,
-                'name'=>$client->name,
-            ]);
-        }
+
+        // Reativa no Clube Yellow (desbloqueia e re-sincroniza, sem bloquear o fluxo local)
+        $clubeYellow = $this->desbloquearVida($client);
+        $this->sincronizarVida($client, ClubeYellowService::deveEnviarCompleto($client));
 
         return response()->json([
             'exec' => true,
             'message' => 'Cliente reativado com sucesso',
+            'clube_yellow' => $clubeYellow,
         ], 200);
     }
 
@@ -708,6 +680,9 @@ class ClientController extends Controller
         // Processar pontos se fornecidos
         $pointsResult = $this->processClientPoints($client, $pontos);
 
+        // Envio 1 da API de Vidas: cria a vida só com o CPF (pré-cadastro)
+        $pointsResult['clube_yellow'] = $this->sincronizarVida($client, false);
+
         // Preparar resposta
         $ret = array_merge($pointsResult, [
             'exec' => true,
@@ -791,20 +766,14 @@ class ClientController extends Controller
         // }
         $clientData['permission_id'] = $this->permission_id;
         $client = Client::create($clientData);
-        $alloyal = null;
-        //verifica se foi salvo com sucesso antes de enviar para Alloyal
+        $clubeYellow = null;
+        //verifica se foi salvo com sucesso antes de enviar para o Clube Yellow
         if($client){
-            $d_send_api['password'] = $password;
-            $d_send_api['id'] = $client['id'];
-            $d_send_api['cpf'] = $client['cpf'];
-            $d_send_api['name'] = $client['name'];
-            $d_send_api['email'] = $client['email'];
-            $alloyal = $this->sendCadastroToAlloyal($d_send_api);
-            // dd($alloyal);
+            $clubeYellow = $this->sincronizarVida($client, true);
         }
         return response()->json([
             'data' => $client,
-            'alloyal' => $alloyal,
+            'clube_yellow' => $clubeYellow,
             'message' => 'Cliente criado com sucesso',
             'status' => 201,
         ], 201);
@@ -895,15 +864,22 @@ class ClientController extends Controller
         try {
             //incluir o phone no cadastro de config.celular
             $d_salvar['config']['celular'] = $d_salvar['phone'] ?? null;
-            //code...
             // dd($d_salvar);
-            //Enviar cadastro para API da alloyal
+            //Enviar cadastro para a API de Vidas do Clube Yellow
             $client->update($d_salvar);
-            $d_send_api = $d_salvar;
-            $d_send_api['password'] = $password;
-            $d_send_api['id'] = $client->id;
-            $d_send_api['cpf'] = $client->cpf;
-            $ret['success'] = $this->sendCadastroToAlloyal($d_send_api);
+
+            $ret['success'] = $this->sincronizarVida($client, true);
+
+            // Link de entrada assinado do novo clube (redirect pós-cadastro)
+            $link = (new ClubeYellowService())->gerarLinkEntrada((string) $client->cpf, $client->name);
+            $ret['success']['redirect'] = $link['exec'] ? $link['link'] : '/login';
+            if (!$link['exec']) {
+                Log::warning('Clube Yellow: não foi possível gerar o link pós-cadastro', [
+                    'client_id' => $client->id,
+                    'message' => $link['message'] ?? null,
+                ]);
+            }
+
             $ret['message'] = 'Cliente ativado com sucesso';
             $ret['status'] = 200;
 
@@ -922,18 +898,96 @@ class ClientController extends Controller
             return response()->json($ret, 500);
         }
     }
-    public function sendCadastroToAlloyal($data_client=[]){
-        $client_id = isset($data_client['id']) ? $data_client['id'] : null;
-        // dd($data_client);
-        $ret['exec'] = false;
-        $response = (new AlloyalController())->create_user_atived([
-            'name' => $data_client['name'],
-            'cpf' => $data_client['cpf'],
-            'email' => $data_client['email'],
-            'password' => $data_client['password'],
-        ],$client_id);
-        $ret = $response;
+    /**
+     * Sincroniza a vida do cliente na API de Vidas do Clube Yellow.
+     */
+    private function sincronizarVida($client, bool $completo = true): array
+    {
+        if (!$client) {
+            return ['exec' => false, 'status' => 0, 'message' => 'Cliente inválido'];
+        }
+
+        $dados = ClubeYellowService::dadosDoCliente($client, $completo);
+        if (empty($dados['cpf'])) {
+            return ['exec' => false, 'status' => 0, 'message' => 'CPF não encontrado'];
+        }
+
+        $ret = (new ClubeYellowService())->enviarVida($dados);
+        $this->registrarSyncVida($client, $ret, 'sync');
+
         return $ret;
+    }
+    /**
+     * Solicita bloqueio da vida no Clube Yellow.
+     */
+    private function bloquearVida($client): array
+    {
+        $ret = (new ClubeYellowService())->bloquear((string) $client->cpf);
+        $this->registrarSyncVida($client, $ret, 'bloquear');
+
+        return $ret;
+    }
+    /**
+     * Solicita desbloqueio da vida no Clube Yellow.
+     */
+    private function desbloquearVida($client): array
+    {
+        $ret = (new ClubeYellowService())->desbloquear((string) $client->cpf);
+        $this->registrarSyncVida($client, $ret, 'desbloquear');
+
+        return $ret;
+    }
+    /**
+     * Solicita cancelamento definitivo da vida no Clube Yellow.
+     */
+    private function cancelarVida($client, ?string $motivo = null): array
+    {
+        $ret = (new ClubeYellowService())->cancelar((string) $client->cpf, $motivo);
+        $this->registrarSyncVida($client, $ret, 'cancelar');
+
+        return $ret;
+    }
+    /**
+     * Guarda o último resultado da integração para exibição no detalhe do cliente.
+     */
+    private function registrarSyncVida($client, array $ret, string $acao): void
+    {
+        try {
+            $atual = json_decode((string) Qlib::get_usermeta($client->id, 'clube_yellow_vidas'), true);
+            $atual = is_array($atual) ? $atual : [];
+
+            $dados = is_array($ret['data'] ?? null) ? $ret['data'] : [];
+            $novo = array_merge($atual, [
+                'exec' => (bool) ($ret['exec'] ?? false),
+                'status' => $ret['status'] ?? null,
+                'message' => $ret['message'] ?? null,
+                'acao' => $acao,
+                'ambiente' => $dados['ambiente'] ?? (Qlib::qoption('clube_yellow_vidas_ambiente') ?: null),
+                'at' => now()->toIso8601String(),
+            ]);
+
+            if (array_key_exists('estado', $dados)) {
+                $novo['estado'] = $dados['estado'];
+                $novo['existe'] = true;
+                $novo['ativo'] = $dados['estado'] === 'ativa';
+            }
+            if (array_key_exists('cpf', $dados)) {
+                $novo['cpf'] = $dados['cpf'];
+            }
+            if (array_key_exists('plano', $dados)) {
+                $novo['plano'] = $dados['plano'];
+            }
+            if (array_key_exists('clube_adicional', $dados)) {
+                $novo['clube_adicional'] = $dados['clube_adicional'];
+            }
+
+            Qlib::update_usermeta($client->id, 'clube_yellow_vidas', json_encode($novo));
+        } catch (\Throwable $th) {
+            Log::warning('Clube Yellow: falha ao salvar usermeta', [
+                'client_id' => $client->id ?? null,
+                'error' => $th->getMessage(),
+            ]);
+        }
     }
     /**
      * Exibir um cliente específico
@@ -966,14 +1020,10 @@ class ClientController extends Controller
         $link_active_cad = Qlib::qoption('link_active_cad') ?? null;
         $link_active_cad = str_replace('{cpf}',$client['cpf'],$link_active_cad);
         $client['link_active_cad'] = $link_active_cad;
-        $client['is_alloyal'] = Qlib::get_usermeta($client['id'],'is_alloyal') ?? false;
-        if(is_string($client['is_alloyal'])){
-            $client['is_alloyal'] = json_decode($client['is_alloyal'], true) ?? false;
-            if(isset($client['is_alloyal']['data'])){
-                $client['is_alloyal'] = $client['is_alloyal']['data'];
-            }
-        }else{
-            $client['is_alloyal'] = false;
+        $client['clube_yellow'] = false;
+        $clubeYellowMeta = Qlib::get_usermeta($client['id'],'clube_yellow_vidas');
+        if(is_string($clubeYellowMeta) && $clubeYellowMeta !== ''){
+            $client['clube_yellow'] = json_decode($clubeYellowMeta, true) ?: false;
         }
 
         return response()->json(['data' => $client]);
@@ -1033,6 +1083,7 @@ class ClientController extends Controller
         // }
 
         $clientToUpdate = Client::findOrFail($id);
+        $statusAnterior = $clientToUpdate->status;
         $validator = Validator::make($request->all(), [
             'tipo_pessoa'   => ['sometimes', Rule::in(['pf','pj'])],
             'name'          => 'sometimes|required|string|max:255',
@@ -1097,11 +1148,20 @@ class ClientController extends Controller
         // dd($clientToUpdate);
         //verifica se foi atualizado com sucesso
         if($clientToUpdate->wasChanged()){
-            $d_send_api = $clientToUpdate->toArray();
-            $d_send_api['password'] = $validated['password'] ?? $clientToUpdate['password'];
-            $d_send_api['id'] = $clientToUpdate['id'];
-            $d_send_api['cpf'] = $clientToUpdate['cpf'];
-            $ret['alloyal'] = $this->sendCadastroToAlloyal($d_send_api);
+            // Transições de status disparam bloqueio/desbloqueio no clube
+            if ($statusAnterior !== $clientToUpdate->status) {
+                if ($clientToUpdate->status === 'inactived') {
+                    $ret['clube_yellow'] = $this->bloquearVida($clientToUpdate);
+                } elseif ($clientToUpdate->status === 'actived') {
+                    $ret['clube_yellow'] = $this->desbloquearVida($clientToUpdate);
+                    $this->sincronizarVida($clientToUpdate, ClubeYellowService::deveEnviarCompleto($clientToUpdate));
+                }
+            } else {
+                $ret['clube_yellow'] = $this->sincronizarVida(
+                    $clientToUpdate,
+                    ClubeYellowService::deveEnviarCompleto($clientToUpdate)
+                );
+            }
             $ret['message'] = 'Cliente atualizado com sucesso';
             $ret['status'] = 200;
             $ret['data'] = $clientToUpdate;
@@ -1144,22 +1204,14 @@ class ClientController extends Controller
             ])
         ]);
 
-        // Atualizar status na alloyal
-        $cpf = $client->cpf;
-        if(!$cpf){
-            return response()->json([
-                'exec' => false,
-                'message' => 'Erro de validação',
-                'errors' => ['cpf' => ['CPF inválido']],
-            ], 422);
-        }
-        $deleAlloyal = (new AlloyalController)->destroy($client->cpf);
-        // $this->sendCadastroToAlloyal($client->toArray());
+        // Bloquear a vida no Clube Yellow (não impede a exclusão local)
+        $ret['clube_yellow'] = $this->bloquearVida($client);
 
         return response()->json([
             'exec' => true,
             'message' => 'Cliente movido para lixeira com sucesso',
             'status' => 200,
+            'clube_yellow' => $ret['clube_yellow'],
         ], 200);
     }
     /**
@@ -1199,31 +1251,6 @@ class ClientController extends Controller
                 ];
             }
         }
-        //ativar na alloyal
-        try{
-            $activateAlloyal = (new AlloyalController)->ativate([
-                'cpf' => $client->cpf,
-                'name' => $client->name,
-            ]);
-            $message = $activateAlloyal['message'] ?? '';
-        }catch(\Exception $e){
-            $message = $e->getMessage();
-            // dd($message);
-            if($type=='json'){
-                return response()->json([
-                    'exec' => false,
-                    'message' => 'Erro ao ativar cliente no provedor',
-                    'errors' => $message,
-                ], 400);
-            }else{
-                return [
-                    'exec' => false,
-                    'message' => 'Erro ao ativar cliente no provedor',
-                    'errors' => $message,
-                ];
-            }
-            return $ret;
-        }
         //ativa localmente
         try{
             $client->status = 'actived';
@@ -1245,37 +1272,27 @@ class ClientController extends Controller
                     'errors' => $message,
                 ];
             }
-            return $ret;
         }
+
+        // Desbloqueia no Clube Yellow e re-sincroniza (falha do provedor não bloqueia a ativação local)
+        $clubeYellow = $this->desbloquearVida($client);
+        $this->sincronizarVida($client, ClubeYellowService::deveEnviarCompleto($client));
+
         if($type=='json'){
-            if($activateAlloyal['exec']){
-                return response()->json([
-                    'exec' => true,
-                    'message' => 'Cliente ativado com sucesso',
-                    'data' => $client,
-                ], 200);
-            }else{
-                return response()->json([
-                    'exec' => false,
-                    'message' => 'Erro ao ativar cliente no provedor',
-                    'errors' => $activateAlloyal['message'],
-                ], 400);
-            }
-        }else{
-            if($activateAlloyal['exec']){
-                return [
-                    'exec' => true,
-                    'message' => 'Cliente ativado com sucesso',
-                    'data' => $client,
-                ];
-            }else{
-                return [
-                    'exec' => false,
-                    'message' => 'Erro ao ativar cliente no provedor',
-                    'errors' => $activateAlloyal['message'],
-                ];
-            }
+            return response()->json([
+                'exec' => true,
+                'message' => 'Cliente ativado com sucesso',
+                'data' => $client,
+                'clube_yellow' => $clubeYellow,
+            ], 200);
         }
+
+        return [
+            'exec' => true,
+            'message' => 'Cliente ativado com sucesso',
+            'data' => $client,
+            'clube_yellow' => $clubeYellow,
+        ];
     }
     /**
      * Inativar um cliente específico
@@ -1315,43 +1332,15 @@ class ClientController extends Controller
             ])
         ]);
 
-        if(!$client){
-            return response()->json([
-                'exec'=>false,
-                'message' => 'Cliente não encontrado',
-                'status' => 404
-            ]);
-        }
-        // dd($client);
-        // if($client->status != 'actived'){
-        //     return response()->json([
-        //         'exec'=>false,
-        //         'message' => 'Cliente não está ativo',
-        //         'status' => 400
-        //     ]);
-        // }
-        //Verifica que ele está na aloyal
-        //solicitar inativação na aloyal
-        $aloyal = (new AlloyalController)->destroy($client->cpf);
-        // dump($aloyal);
-        if($aloyal['exec']){
-            // Mover para lixeira em vez de excluir permanentemente
-            $client->update([
-                'excluido' => 's',
-                'status' => 'inactived',
-                'ativo' => 'n',
-                'reg_deletado' => json_encode([
-                    'usuario' => $request->user()->id,
-                    'nome' => $request->user()->name,
-                    'created_at' => now(),
-                ])
-            ]);
-        }
+        // Solicita bloqueio no Clube Yellow (falha do provedor não impede a inativação local)
+        $clubeYellow = $this->bloquearVida($client);
+
         if($client->excluido == 's'){
             return response()->json([
                 'exec' => true,
                 'message' => 'Cliente inativado com sucesso',
                 'status' => 200,
+                'clube_yellow' => $clubeYellow,
             ], 200);
         }
         return response()->json([
@@ -1493,11 +1482,15 @@ class ClientController extends Controller
             ->where('permission_id', $this->permission_client_id)
             ->firstOrFail();
 
+        // Cancelamento definitivo no Clube Yellow (não impede a exclusão local)
+        $clubeYellow = $this->cancelarVida($client, 'Exclusão definitiva na loja');
+
         $client->delete();
 
         return response()->json([
             'message' => 'Cliente excluído permanentemente',
-            'status' => 200
+            'status' => 200,
+            'clube_yellow' => $clubeYellow,
         ]);
     }
 

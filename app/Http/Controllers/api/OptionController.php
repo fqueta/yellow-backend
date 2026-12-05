@@ -52,6 +52,18 @@ class OptionController extends Controller
             $q->whereNull('excluido')->orWhere('excluido', '!=', 's');
         });
 
+        // Usuários não-admin (ex.: clientes) não podem ler credenciais/segredos
+        $isAdmin = $user->permission_id !== null && (int) $user->permission_id <= 5;
+        if (!$isAdmin) {
+            $query->where(function($q) {
+                $q->whereNull('tags')
+                    ->orWhere(function($q2) {
+                        $q2->where('tags', 'not like', '%clube_yellow%')
+                            ->where('tags', 'not like', '%alloyal%');
+                    });
+            });
+        }
+
         if ($request->filled('name')) {
             $query->where('name', 'like', '%' . $request->input('name') . '%');
         }

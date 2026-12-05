@@ -74,6 +74,42 @@ class OptionsTableSeeder extends Seeder
                 'url'   => 'frontend_url',
                 'tags'  => 'frontend',
             ],
+            [
+                'name'  => 'URL do Clube Yellow',
+                'value' => 'https://antenamais.clubeyellow.com.br',
+                'url'   => 'clube_yellow_url',
+                'tags'  => 'clube_yellow',
+            ],
+            [
+                'name'  => 'Segredo do link de entrada',
+                'value' => '',
+                'url'   => 'clube_yellow_link_secret',
+                'tags'  => 'clube_yellow',
+            ],
+            [
+                'name'  => 'URL da API de Vidas',
+                'value' => 'https://aevnipbuvcocdeevbcpx.supabase.co/functions/v1/api-vidas',
+                'url'   => 'clube_yellow_vidas_url',
+                'tags'  => 'clube_yellow',
+            ],
+            [
+                'name'  => 'Ambiente da API de Vidas',
+                'value' => app()->environment('production') ? 'producao' : 'teste',
+                'url'   => 'clube_yellow_vidas_ambiente',
+                'tags'  => 'clube_yellow',
+            ],
+            [
+                'name'  => 'Token da API de Vidas - teste',
+                'value' => '',
+                'url'   => 'clube_yellow_vidas_token_teste',
+                'tags'  => 'clube_yellow',
+            ],
+            [
+                'name'  => 'Token da API de Vidas - produção',
+                'value' => '',
+                'url'   => 'clube_yellow_vidas_token_producao',
+                'tags'  => 'clube_yellow',
+            ],
         ]);
     }
 }

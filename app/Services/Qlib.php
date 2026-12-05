@@ -206,6 +206,7 @@ class Qlib
         $tenantId = function_exists('tenant') && tenant() ? tenant('id') : 'central';
         
         $cacheKeys = [
+            $url . '_',
             $url . '_default',
             $url . '_array',
             $url . '_json'
@@ -217,6 +218,7 @@ class Qlib
         $store = \Illuminate\Support\Facades\Cache::driver()->getStore();
         $cache = new \Illuminate\Cache\Repository($store);
 
+        $cache->forget("tenant_{$tenantId}_option_{$url}_");
         $cache->forget("tenant_{$tenantId}_option_{$url}_default");
         $cache->forget("tenant_{$tenantId}_option_{$url}_array");
         $cache->forget("tenant_{$tenantId}_option_{$url}_json");
